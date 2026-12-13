@@ -71,8 +71,15 @@ both build jobs verify the Arch Linux ARM signature and pinned SHA-256 as for ev
 The desktop workflow replaces the same-version `kwin_wayland` executable and `libkwin.so`; the rest
 comes from the signature-checked Arch packages. `desktop-kde.kwin.txt` records the source, patch,
 executable, library and build package hashes. Corresponding source is
-https://download.kde.org/stable/plasma/6.8.4/ kwin-6.8.4.tar.xz plus the patch in this repository.
-
+https://download.kde.org/stable/plasma/6.8.4/kwin-6.8.4.tar.xz plus the patch in this repository.
+No VM guests are running outdated hypervisor (qemu) binaries on this host.
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.security.capability'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.security.capability'
+tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.security.capability'
+sha256sum: WARNING: 1 computed checksum did NOT match
+/tmp/tmp.HR1JuX92cq/kwin.tar.xz: FAILED
+Process completed with exit code 1.
+##[debug]Finishing: Build KWin with nested desktop scaling
 The inventories use `.gzip` rather than `.gz`: Android's asset packer expands `.gz` and strips
 its suffix. The shared local/CI runtime payload check verifies the exact APK names and bytes.
 
