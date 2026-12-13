@@ -134,9 +134,15 @@
       },
       "recipe_inputs": {
         "tools/dxvk/build.sh": "88b656292a6a8c92974f1c014dd685e104818ef45af5fa4e62b729452c969d6e",
+        "tools/dxvk/check_hud_storage_format.py": "096b614f5dba4315b71e9319a63c93f67de43878c835a7dea481b409d64feb43",
+        "tools/dxvk/check_d3d9_single_sample.py": "84357aa119eaed12de3f4de8866e7d79685501a714a09c691a589486e9c2082a",
         "tools/dxvk/check_present_sync.py": "42e2a590e17c1f53e5cd4100ef3d19a5bdcce31a6d7a18fbf9961f4ef27d5063",
-        "tools/dxvk/patches/0001-check-direct3d-bc-formats.patch": "d38fc4d773b7974498dcb377dbaa883c9bba36aefa3235b39bca69d6dd220c77",
-        "tools/dxvk/patches/0002-present-semaphore-per-swapchain-image.patch": "c802789a33099d3efc3413a297e2b752f8eb84c18cbfbdfc04e188f4090410d0",
+        "tools/dxvk/patches/0001-check-direct3d-bc-formats.patch": "551675fcb8d8dba0f527ef988230843d0e32ee0786185844418617b2127f1209",
+        "tools/dxvk/patches/0002-present-semaphore-per-swapchain-image.patch": "f222eafa9500dcf247f3eb5ded069c7bff58bbc9c4bc1b85f70496ff45a3e97d",
+        "tools/dxvk/patches/0003-hud-explicit-r8-texel-format.patch": "4cc88847c74cb94f154f47477bfc572d4cc6e136c8fd95daee4b7179f2efee5e",
+        "tools/dxvk/patches/0004-d3d9-force-single-sample.patch": "275139b8cb8740ffc8d8ba62517bf84f890dd04ad521d85e0a12e46744aeb3f9",
+        "tools/dxvk/patches/0005-keyed-mutex-without-fence.patch": "60fd56e15bffbef6ff542154853dad517f0f7a90370be67bc726e2fab4c48b74",
+        "tools/dxvk/patches/0006-keyed-mutex-release-flushes-pending-work.patch": "48d657bb4be531e9b30fd90982d1b0515ccb826c0ab3be879721192b5793e232",
         "tools/dxvk/source.env": "e49b0757f203f88783360c06118f60945242fde8738419e0b27cf2531bf3a365"
       },
       "sha256": "d08dd962ced3482883ad9e9eb4903a4d27a3756b4f989a97ecdfcccb53fbee66",
@@ -323,8 +329,8 @@
     },
     "recipe_inputs": {
       "tools/hybris/build_runtime.sh": "bc83472ecfd886841c8c2c436080cdee0a27ce0d860ffbffe45a75fbc6b2b21d",
-      "tools/hybris/patches/0001-dxvk-bc-profile.patch": "b90605e51256595de4453352865aa198e59bd2d392ac6b7c2a60f38c57727c9d",
-      "tools/hybris/powervr-hal-version.patch": "d3ed8ca03e5a874b9dc46651983117760c7490b96127335625d0480a2b85e66f",
+      "tools/hybris/patches/0001-dxvk-bc-profile.patch": "3bb274dfc5a32c678370e41bfcf40365dc3c49c8bf1f1faaf7d781321e44db19",
+      "tools/hybris/powervr-hal-version.patch": "c29f5cd0f26206a7c10d0f686d348c7dd9ef3605a58289d9676a819508514f1c",
       "tools/hybris/source.env": "9ae7985f2052dbcc8b9666494bc8a711ec85013f6a27d6d72d9729c32b919dd8"
     },
     "sha256": "f4f12c26ed21003c2c98a7cececd76c8a3b332d79ece9d1f963cf3b9e8943978",
