@@ -1,26 +1,22 @@
-diff --git a/src/dxvk/dxvk_presenter.cpp b/src/dxvk/dxvk_presenter.cpp
-index 643f7c5..4dc8c4d 100644
---- a/src/dxvk/dxvk_presenter.cpp
-+++ b/src/dxvk/dxvk_presenter.cpp
-@@ -161,6 +161,10 @@ namespace dxvk {
-
-     // Return relevant Vulkan objects for the acquired image
-     sync = m_semaphores.at(m_frameIndex);
-+    // Without a present fence, reacquiring this image is the only guarantee
-+    // that its previous presentation has consumed the wait semaphore.
-+    if (!m_hasSwapchainMaintenance1)
-+      sync.present = m_semaphores.at(m_imageIndex).present;
-     image = m_images.at(m_imageIndex);
-
-     m_presentPending = true;
-@@ -239,7 +243,9 @@ namespace dxvk {
-
-     VkPresentInfoKHR info = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
-     info.waitSemaphoreCount = 1;
--    info.pWaitSemaphores    = &currSync.present;
-+    info.pWaitSemaphores    = m_hasSwapchainMaintenance1
-+                           ? &currSync.present
-+                           : &m_semaphores.at(m_imageIndex).present;
-     info.swapchainCount     = 1;
-     info.pSwapchains        = &m_swapchain;
-     info.pImageIndices      = &m_imageIndex;
+diff --git a/src/dxgi/dxgi_adapter.cpp b/src/dxgi/dxgi_adapter.cpp
+index b10026e8..97754749 100644
+--- a/src/dxgi/dxgi_adapter.cpp
++++ b/src/dxgi/dxgi_adapter.cpp
+@@ -315,6 +315,17 @@ namespace dxvk {
+       pVideoMemoryInfo->AvailableForReservation += memInfo.heaps[i].heapSize / 2;
+     }
+ 
++    // On unified memory the heap budget is most of system RAM, and games that size their
++    // texture caches from it can push the device into swap. Honour the configured limits.
++    const DxgiOptions* options = m_factory->GetOptions();
++    VkDeviceSize budgetLimit = (heapFlags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
++      ? options->maxDeviceMemory : options->maxSharedMemory;
++
++    if (budgetLimit > 0) {
++      pVideoMemoryInfo->Budget = std::min<UINT64>(pVideoMemoryInfo->Budget, budgetLimit);
++      pVideoMemoryInfo->AvailableForReservation = std::min<UINT64>(pVideoMemoryInfo->AvailableForReservation, budgetLimit / 2);
++    }
++
+     // We don't implement reservation, but the observable
+     // behaviour should match that of Windows drivers
+     uint32_t segmentId = uint32_t(MemorySegmentGroup);
