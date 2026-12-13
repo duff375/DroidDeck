@@ -1,12 +1,341 @@
---- a/hybris/vulkan/icd/icd.c
-+++ b/hybris/vulkan/icd/icd.c
-@@ -71,7 +71,8 @@
-     int result = module->methods->open(module, HWVULKAN_DEVICE_0,
-                                       (hw_device_t **)&candidate);
-     if (result || !candidate || candidate->common.tag != HARDWARE_DEVICE_TAG ||
--        candidate->common.version != HWVULKAN_DEVICE_API_VERSION_0_1 ||
-+        (candidate->common.version != HWVULKAN_DEVICE_API_VERSION_0_1 &&
-+         candidate->common.version != HARDWARE_DEVICE_API_VERSION(0, 1)) ||
-         !candidate->CreateInstance || !candidate->GetInstanceProcAddr ||
-         !candidate->EnumerateInstanceExtensionProperties) {
-         fprintf(stderr, "hybris ICD: incompatible Vulkan HAL device (open=%d)\n", result);
+diff --git a/hybris/vulkan/compat/bc_commands.c b/hybris/vulkan/compat/bc_commands.c
+index cf62d7d..2882659 100644
+--- a/hybris/vulkan/compat/bc_commands.c
++++ b/hybris/vulkan/compat/bc_commands.c
+@@ -48,7 +48,7 @@ static void remove_command(struct hybris_bc_device *device, VkCommandBuffer hand
+     struct hybris_bc_command *command = *link;
+     if (command) *link = command->next;
+     pthread_mutex_unlock(&device->guard);
+-    if (command) { hybris_bc_command_retire(command); hybris_bc_free(device, command); }
++    if (command) { hybris_bc_commands_changed(); hybris_bc_command_retire(command); hybris_bc_free(device, command); }
+ }
+ static void VKAPI_CALL free_commands(VkDevice handle, VkCommandPool pool, uint32_t count,
+     const VkCommandBuffer *commands)
+@@ -138,6 +138,7 @@ static void VKAPI_CALL destroy_pool(VkDevice handle, VkCommandPool pool, const V
+     PROC(DestroyCommandPool);
+     DestroyCommandPool(handle, pool, allocator);
+     struct hybris_bc_command *retired = detach_pool(device, pool);
++    if (retired) hybris_bc_commands_changed();
+     while (retired) {
+         struct hybris_bc_command *next = retired->next;
+         hybris_bc_command_retire(retired);
+diff --git a/hybris/vulkan/compat/bc_context.c b/hybris/vulkan/compat/bc_context.c
+index 2247d23..ec84fad 100644
+--- a/hybris/vulkan/compat/bc_context.c
++++ b/hybris/vulkan/compat/bc_context.c
+@@ -4,6 +4,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <stddef.h>
++#include <stdatomic.h>
+ 
+ static pthread_mutex_t guard = PTHREAD_MUTEX_INITIALIZER;
+ static struct hybris_bc_device *devices;
+@@ -55,8 +56,26 @@ struct hybris_bc_device *hybris_bc_device_find(VkDevice handle)
+     pthread_mutex_unlock(&guard);
+     return device;
+ }
++/* Bumped whenever a command record may be freed or a device goes away, so a
++ * per-thread cache of the last lookup never returns a stale record. */
++static atomic_ulong command_generation = 1;
++static __thread struct {
++    unsigned long generation;
++    VkCommandBuffer handle;
++    struct hybris_bc_command *command;
++    struct hybris_bc_device *owner;
++} command_cache;
++void hybris_bc_commands_changed(void)
++{
++    atomic_fetch_add_explicit(&command_generation, 1, memory_order_acq_rel);
++}
+ struct hybris_bc_command *hybris_bc_command_find(VkCommandBuffer handle, struct hybris_bc_device **owner)
+ {
++    unsigned long generation = atomic_load_explicit(&command_generation, memory_order_acquire);
++    if (command_cache.generation == generation && command_cache.handle == handle) {
++        *owner = command_cache.owner;
++        return command_cache.command;
++    }
+     struct hybris_bc_command *command = NULL;
+     *owner = NULL;
+     pthread_mutex_lock(&guard);
+@@ -67,13 +86,38 @@ struct hybris_bc_command *hybris_bc_command_find(VkCommandBuffer handle, struct
+         pthread_mutex_unlock(&device->guard);
+     }
+     pthread_mutex_unlock(&guard);
++    if (command) {
++        command_cache.generation = generation;
++        command_cache.handle = handle;
++        command_cache.command = command;
++        command_cache.owner = *owner;
++    }
+     return command;
+ }
++static size_t image_bucket(VkImage handle)
++{
++    uint64_t key = (uint64_t)(uintptr_t)handle;
++    key ^= key >> 33; key *= UINT64_C(0xff51afd7ed558ccd); key ^= key >> 33;
++    return (size_t)(key & (HYBRIS_BC_IMAGE_BUCKETS - 1));
++}
++/* Callers hold device->guard. */
++void hybris_bc_resource_link(struct hybris_bc_device *device, struct hybris_bc_resource *resource)
++{
++    size_t bucket = image_bucket(resource->handle);
++    resource->bucket_next = device->image_buckets[bucket];
++    device->image_buckets[bucket] = resource;
++}
++void hybris_bc_resource_unlink(struct hybris_bc_device *device, struct hybris_bc_resource *resource)
++{
++    struct hybris_bc_resource **link = &device->image_buckets[image_bucket(resource->handle)];
++    while (*link && *link != resource) link = &(*link)->bucket_next;
++    if (*link) *link = resource->bucket_next;
++}
+ struct hybris_bc_resource *hybris_bc_resource_find(struct hybris_bc_device *device, VkImage handle)
+ {
+     pthread_mutex_lock(&device->guard);
+-    struct hybris_bc_resource *image = device->images;
+-    while (image && image->handle != handle) image = image->next;
++    struct hybris_bc_resource *image = device->image_buckets[image_bucket(handle)];
++    while (image && image->handle != handle) image = image->bucket_next;
+     pthread_mutex_unlock(&device->guard);
+     return image;
+ }
+@@ -92,6 +136,7 @@ void hybris_bc_device_remove(VkDevice handle)
+     if (device) *link = device->next;
+     pthread_mutex_unlock(&guard);
+     if (!device) return;
++    hybris_bc_commands_changed();
+     while (device->commands) {
+         struct hybris_bc_command *next = device->commands->next;
+         hybris_bc_command_retire(device->commands);
+diff --git a/hybris/vulkan/compat/bc_context.h b/hybris/vulkan/compat/bc_context.h
+index c9c6482..b00c87b 100644
+--- a/hybris/vulkan/compat/bc_context.h
++++ b/hybris/vulkan/compat/bc_context.h
+@@ -20,7 +20,9 @@ struct hybris_bc_resource {
+     VkAllocationCallbacks allocator;
+     int custom_allocator;
+     struct hybris_bc_resource *next;
++    struct hybris_bc_resource *bucket_next;
+ };
++#define HYBRIS_BC_IMAGE_BUCKETS 4096
+ struct hybris_bc_device {
+     VkDevice handle;
+     PFN_vkGetDeviceProcAddr resolver;
+@@ -33,6 +35,7 @@ struct hybris_bc_device {
+     int custom_allocator;
+     pthread_mutex_t guard;
+     struct hybris_bc_resource *images;
++    struct hybris_bc_resource *image_buckets[HYBRIS_BC_IMAGE_BUCKETS];
+     struct hybris_bc_command *commands;
+     struct hybris_bc_device *next;
+ };
+@@ -43,6 +46,9 @@ void hybris_bc_device_remove(VkDevice handle);
+ struct hybris_bc_device *hybris_bc_device_find(VkDevice handle);
+ struct hybris_bc_command *hybris_bc_command_find(VkCommandBuffer handle, struct hybris_bc_device **owner);
+ struct hybris_bc_resource *hybris_bc_resource_find(struct hybris_bc_device *device, VkImage handle);
++void hybris_bc_commands_changed(void);
++void hybris_bc_resource_link(struct hybris_bc_device *device, struct hybris_bc_resource *resource);
++void hybris_bc_resource_unlink(struct hybris_bc_device *device, struct hybris_bc_resource *resource);
+ void *hybris_bc_alloc(struct hybris_bc_device *device, size_t size);
+ void hybris_bc_free(struct hybris_bc_device *device, void *memory);
+ void hybris_bc_command_retire(struct hybris_bc_command *command);
+diff --git a/hybris/vulkan/compat/bc_resources.c b/hybris/vulkan/compat/bc_resources.c
+index 74cc0c9..d856c72 100644
+--- a/hybris/vulkan/compat/bc_resources.c
++++ b/hybris/vulkan/compat/bc_resources.c
+@@ -44,6 +44,7 @@ static VkResult VKAPI_CALL create_image(VkDevice handle, const VkImageCreateInfo
+     pthread_mutex_lock(&device->guard);
+     resource->next = device->images;
+     device->images = resource;
++    hybris_bc_resource_link(device, resource);
+     pthread_mutex_unlock(&device->guard);
+     return VK_SUCCESS;
+ }
+@@ -55,7 +56,7 @@ static void VKAPI_CALL destroy_image(VkDevice handle, VkImage image, const VkAll
+     struct hybris_bc_resource **link = &device->images;
+     while (*link && (*link)->handle != image) link = &(*link)->next;
+     struct hybris_bc_resource *resource = *link;
+-    if (resource) *link = resource->next;
++    if (resource) { *link = resource->next; hybris_bc_resource_unlink(device, resource); }
+     pthread_mutex_unlock(&device->guard);
+     if (resource && resource->emulated.image) hybris_bc_image_destroy(&resource->emulated, allocator);
+     else { PROC(DestroyImage); DestroyImage(handle, image, allocator); }
+diff --git a/hybris/vulkan/layer/commands.c b/hybris/vulkan/layer/commands.c
+index 3285c44..74b143d 100644
+--- a/hybris/vulkan/layer/commands.c
++++ b/hybris/vulkan/layer/commands.c
+@@ -7,6 +7,7 @@
+ #include "../compat/rendering_segments.h"
+ #include <pthread.h>
+ #include <string.h>
++#include <stdatomic.h>
+ 
+ /* Only compatibility metadata is owned here. Driver command handles and their
+  * dispatch headers remain untouched. Pool/device destruction is externally
+@@ -32,6 +33,19 @@ struct pool_state {
+ static pthread_mutex_t guard = PTHREAD_MUTEX_INITIALIZER;
+ static struct command_state *commands;
+ static struct pool_state *pools;
++/* Bumped before any command record is freed so the per-thread cache below
++ * never hands out a record that no longer exists. */
++static atomic_ulong command_generation = 1;
++static void commands_changed(void)
++{
++    atomic_fetch_add_explicit(&command_generation, 1, memory_order_acq_rel);
++}
++static __thread struct {
++    unsigned long generation;
++    VkCommandBuffer handle;
++    VkDevice owner;
++    uint64_t device_generation;
++} command_cache;
+ 
+ static PFN_vkVoidFunction inner(const struct hybris_layer_device *device, const char *name)
+ {
+@@ -39,6 +53,7 @@ static PFN_vkVoidFunction inner(const struct hybris_layer_device *device, const
+ }
+ static void free_commands(struct command_state *list)
+ {
++    if (list) commands_changed();
+     while (list) {
+         struct command_state *next = list->next;
+         if (list->handle) hybris_readback_reset_command(list->handle);
+@@ -71,10 +86,22 @@ int hybris_layer_command_device(VkCommandBuffer command, struct hybris_layer_dev
+ {
+     VkDevice owner = VK_NULL_HANDLE;
+     uint64_t generation = 0;
+-    pthread_mutex_lock(&guard);
+-    for (const struct command_state *state = commands; state; state = state->next)
+-        if (state->handle == command) { owner = state->device; generation = state->generation; break; }
+-    pthread_mutex_unlock(&guard);
++    unsigned long cached = atomic_load_explicit(&command_generation, memory_order_acquire);
++    if (command_cache.generation == cached && command_cache.handle == command) {
++        owner = command_cache.owner;
++        generation = command_cache.device_generation;
++    } else {
++        pthread_mutex_lock(&guard);
++        for (const struct command_state *state = commands; state; state = state->next)
++            if (state->handle == command) { owner = state->device; generation = state->generation; break; }
++        pthread_mutex_unlock(&guard);
++        if (owner) {
++            command_cache.generation = cached;
++            command_cache.handle = command;
++            command_cache.owner = owner;
++            command_cache.device_generation = generation;
++        }
++    }
+     return owner && hybris_layer_lookup_device(owner, device) && device->generation == generation;
+ }
+ int hybris_layer_command_allocator(VkCommandBuffer command, VkAllocationCallbacks *allocator)
+diff --git a/hybris/vulkan/layer/device.c b/hybris/vulkan/layer/device.c
+index 00148ce..3dd10b5 100644
+--- a/hybris/vulkan/layer/device.c
++++ b/hybris/vulkan/layer/device.c
+@@ -16,6 +16,7 @@
+ #include <pthread.h>
+ #include <stdio.h>
+ #include <string.h>
++#include <stdatomic.h>
+ 
+ struct device_state {
+     struct hybris_layer_device device;
+@@ -27,15 +28,37 @@ struct device_state {
+ static pthread_mutex_t guard = PTHREAD_MUTEX_INITIALIZER;
+ static struct device_state *devices;
+ static uint64_t next_generation;
++/* Bumped whenever the device registry changes; per-thread lookup caches
++ * compare it so they never return a removed device or a stale function. */
++static atomic_ulong registry_generation = 1;
++static void registry_changed(void)
++{
++    atomic_fetch_add_explicit(&registry_generation, 1, memory_order_acq_rel);
++}
++static __thread struct {
++    unsigned long generation;
++    void *key;
++    struct hybris_layer_device device;
++} lookup_cache;
+ 
+ static int lookup(const void *handle, struct hybris_layer_device *out)
+ {
+     void *key = hybris_layer_dispatch_key(handle);
++    unsigned long generation = atomic_load_explicit(&registry_generation, memory_order_acquire);
++    if (lookup_cache.generation == generation && lookup_cache.key == key) {
++        *out = lookup_cache.device;
++        return 1;
++    }
+     int found = 0;
+     pthread_mutex_lock(&guard);
+     for (const struct device_state *state = devices; state; state = state->next)
+         if (state->key == key) { *out = state->device; found = 1; break; }
+     pthread_mutex_unlock(&guard);
++    if (found) {
++        lookup_cache.generation = generation;
++        lookup_cache.key = key;
++        lookup_cache.device = *out;
++    }
+     return found;
+ }
+ int hybris_layer_lookup_device(VkDevice device, struct hybris_layer_device *out)
+@@ -111,6 +134,7 @@ VkResult VKAPI_CALL hybris_layer_create_device(VkPhysicalDevice physical,
+     devices = state;
+     hybris_layer_trace_lifetime("create", state->device.generation, *out, instance.generation);
+     pthread_mutex_unlock(&guard);
++    registry_changed();
+     if (state->device.application_policy)
+         fprintf(stderr, "HYBRIS_APPLICATION_POLICY flags=0x%x generation=%llu\n",
+             state->device.application_policy, (unsigned long long)state->device.generation);
+@@ -130,13 +154,21 @@ void VKAPI_CALL hybris_layer_destroy_device(VkDevice handle, const VkAllocationC
+     for (struct device_state **slot = &devices; *slot; slot = &(*slot)->next)
+         if ((*slot)->device.handle == handle) { retired = *slot; *slot = retired->next; break; }
+     pthread_mutex_unlock(&guard);
++    registry_changed();
+     if (!retired) return;
+     hybris_layer_trace_lifetime("destroy", retired->device.generation, handle, retired->device.instance_generation);
+     ((PFN_vkDestroyDevice)retired->device.resolver(handle, "vkDestroyDevice"))(handle, allocator);
+     hybris_scaled_free(retired->custom_allocator ? &retired->allocator : NULL, retired);
+ }
+ 
+-PFN_vkVoidFunction hybris_layer_device_inner_proc(VkDevice handle, const char *name)
++#define INNER_CACHE_SLOTS 64
++static __thread struct {
++    unsigned long generation;
++    VkDevice handle;
++    char name[64];
++    PFN_vkVoidFunction function;
++} inner_cache[INNER_CACHE_SLOTS];
++static PFN_vkVoidFunction resolve_inner(VkDevice handle, const char *name)
+ {
+     struct hybris_layer_device device;
+     if (!name || !hybris_layer_lookup_device(handle, &device) ||
+@@ -149,6 +181,30 @@ PFN_vkVoidFunction hybris_layer_device_inner_proc(VkDevice handle, const char *n
+     if (!compat) compat = hybris_vertex_stores_proc(name);
+     return compat ? compat : next;
+ }
++/* Hot command hooks resolve their next function on every call; the answer only
++ * changes with the device registry, so cache it per thread by name. */
++PFN_vkVoidFunction hybris_layer_device_inner_proc(VkDevice handle, const char *name)
++{
++    if (!name) return NULL;
++    size_t length = strlen(name);
++    if (length >= sizeof(inner_cache[0].name)) return resolve_inner(handle, name);
++    unsigned hash = 2166136261u;
++    for (size_t i = 0; i < length; ++i) hash = (hash ^ (unsigned char)name[i]) * 16777619u;
++    hash ^= (unsigned)((uintptr_t)handle >> 4);
++    unsigned long generation = atomic_load_explicit(&registry_generation, memory_order_acquire);
++    unsigned slot = hash % INNER_CACHE_SLOTS;
++    if (inner_cache[slot].generation == generation && inner_cache[slot].handle == handle &&
++        !strcmp(inner_cache[slot].name, name))
++        return inner_cache[slot].function;
++    PFN_vkVoidFunction function = resolve_inner(handle, name);
++    if (function) {
++        inner_cache[slot].generation = generation;
++        inner_cache[slot].handle = handle;
++        memcpy(inner_cache[slot].name, name, length + 1);
++        inner_cache[slot].function = function;
++    }
++    return function;
++}
+ PFN_vkVoidFunction hybris_layer_device_dispatch(const char *name, int track_commands)
+ {
+     PFN_vkVoidFunction compat = NULL;
